@@ -1,0 +1,26 @@
+# Translation file for MyStore module
+
+#
+# Generic
+#
+ModuleMyStoreName = My Store
+ModuleMyStoreDesc = My Store module description
+
+#
+# Admin page
+#
+MyStoreSetup = My Store setup
+Settings = Settings
+MyStoreSetupPage = My Store setup page
+
+#
+# About page
+#
+About = About
+MyStoreAbout = About My Store
+MyStoreAboutPage = My Store about page
+
+#
+# Index page
+#
+MyStoreArea = Home My Store
