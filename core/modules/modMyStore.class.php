@@ -175,12 +175,20 @@ class modMyStore extends DolibarrModules
 	 */
 	public function init($options = '')
 	{
+		global $conf;
+
 		$result = $this->_load_tables('/mystore/sql/');
 		if ($result < 0) {
 			return -1;
 		}
 
 		$this->remove($options);
+
+		// Force Dolibarr to look into this module's langs directory first, so that
+		// MyStore's own translations (e.g. langs/sr_RS/cashdesk.lang, the Serbian
+		// Latin POS terminal translation) take priority over the core lang files.
+		// This is the documented mechanism (see Translate::setDefaultLang / load).
+		dolibarr_set_const($this->db, 'MAIN_FORCELANGDIR', '/custom/mystore', 'chaine', 0, 'Priority to MyStore lang files (POS Serbian Latin)', $conf->entity);
 
 		$sql = array();
 
@@ -195,6 +203,12 @@ class modMyStore extends DolibarrModules
 	 */
 	public function remove($options = '')
 	{
+		global $conf;
+
+		// Drop the lang-directory priority set in init() so core lang files are
+		// used again once MyStore is disabled.
+		dolibarr_del_const($this->db, 'MAIN_FORCELANGDIR', $conf->entity);
+
 		$sql = array();
 		return $this->_remove($sql, $options);
 	}

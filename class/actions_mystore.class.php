@@ -447,12 +447,14 @@ class ActionsMystore
 	$("#ModalRefund").remove();
 	$("body").append('.json_encode($modalhtml).');
 
-	// Add the Refund button just after the core "Create credit note" button
+	// Add the Refund button just after the core "Create credit note" button,
+	// then hide the native "Create credit note" button (staff use Refund instead).
 	var cnbtn = $("#poslines button[onclick*=\'ModalCreditNote\']");
 	if (cnbtn.length > 0 && $("#mystorerefundbutton").length == 0) {
 		cnbtn.after(\' <button id="mystorerefundbutton" type="button">'.dol_escape_js($langs->trans('MyStoreRefund')).'</button>\');
 		$("#mystorerefundbutton").on("click", function () { ModalBox("ModalRefund"); });
 	}
+	cnbtn.hide();
 
 	// Touch friendly +/- steppers
 	$("#ModalRefund .mystore-refund-step").on("click", function () {
