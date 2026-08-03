@@ -24,3 +24,20 @@ MyStoreAboutPage = My Store about page
 # Index page
 #
 MyStoreArea = Home My Store
+
+#
+# TakePOS refund
+#
+MyStoreRefund = Refund
+MyStoreRefundTitle = Refund items from %s
+MyStoreRefundProduct = Product
+MyStoreRefundUnitPrice = Unit price
+MyStoreRefundQtySold = Sold
+MyStoreRefundQtyToReturn = Return
+MyStoreRefundDo = Refund selected items
+MyStoreRefundNothingSelected = Select at least one quantity to return
+MyStoreRefundConfirm = Refund %s to the customer?
+MyStoreRefundDone = Refund done. Credit note %s created, stock updated, %s returned in cash.
+MyStoreRefundDoneNoPayment = Credit note %s created and stock updated, but no cash payment was recorded (no cash account configured for this terminal).
+MyStoreRefundErrorNoLines = No valid lines to refund
+MyStoreRefundErrorSourceInvoice = Source invoice cannot be refunded
