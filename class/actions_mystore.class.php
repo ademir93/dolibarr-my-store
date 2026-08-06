@@ -76,6 +76,137 @@ class ActionsMystore
 	}
 
 	/**
+	 * Is the given user a member of the "sales" landing group?
+	 *
+	 * The group name defaults to "Sales" and can be overridden with the global
+	 * constant MYSTORE_POS_LANDING_GROUP. Membership is scoped to the current
+	 * entity. Shared by the login redirect and the header CSS hiding below.
+	 *
+	 * @param User $user User to test
+	 * @return bool			True if the user belongs to the target group
+	 */
+	private function userInSalesGroup($user)
+	{
+		if (empty($user) || empty($user->id)) {
+			return false;
+		}
+
+		$targetgroup = getDolGlobalString('MYSTORE_POS_LANDING_GROUP', 'Sales');
+		if (empty($targetgroup)) {
+			return false;
+		}
+
+		$ismember = false;
+		$sql = "SELECT ug.rowid";
+		$sql .= " FROM ".MAIN_DB_PREFIX."usergroup as ug";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."usergroup_user as ugu ON ugu.fk_usergroup = ug.rowid";
+		$sql .= " WHERE ugu.fk_user = ".((int) $user->id);
+		$sql .= " AND ug.entity IN (".getEntity('usergroup').")";
+		$sql .= " AND ug.nom = '".$this->db->escape($targetgroup)."'";
+		$resql = $this->db->query($sql);
+		if ($resql) {
+			$ismember = ($this->db->num_rows($resql) > 0);
+			$this->db->free($resql);
+		}
+
+		return $ismember;
+	}
+
+	/**
+	 * printCommonFooter hook (context 'main', fired on every back-office page).
+	 *
+	 * For members of the "sales" group, injects a small CSS block that hides three
+	 * top-header items on the right side: the Home tab, the global search input and
+	 * its clear/submit affordance. Everyone else is left untouched.
+	 *
+	 * printCommonFooter does not emit $hookmanager->resPrint, so the HTML must be
+	 * printed directly here (returning 0 keeps the normal footer running).
+	 *
+	 * @param array<string,mixed>	$parameters		Hook metadata (context, etc...)
+	 * @param CommonObject|string	$object			Current object (unused)
+	 * @param string				$action			Current action
+	 * @param HookManager			$hookmanager	Hook manager
+	 * @return int									0 = OK
+	 */
+	public function printCommonFooter($parameters, &$object, &$action, $hookmanager)
+	{
+		global $user;
+
+		if (!$this->userInSalesGroup($user)) {
+			return 0;
+		}
+
+		print "\n<!-- mystore: hide header items for the Sales group -->\n";
+		print '<style type="text/css">'."\n";
+		// Home tab in the top horizontal menu.
+		print "#mainmenutd_home { display: none !important; }\n";
+		// Whole top-right global search dropdown (input + magnifier + clear button).
+		print "#topmenu-global-search-dropdown { display: none !important; }\n";
+		// Fallbacks in case the search input is rendered outside that container.
+		print "#top-global-search-input { display: none !important; }\n";
+		print "#top-global-search-input::-webkit-search-cancel-button { -webkit-appearance: none; display: none !important; }\n";
+		print "</style>\n";
+
+		return 0;
+	}
+
+	/**
+	 * afterLogin hook (context 'login', fired once from main.inc.php right after a
+	 * successful authentication, before the MAIN_LANDING_PAGE redirect block).
+	 *
+	 * Sends members of the "sales" group straight to the POS terminal so that a
+	 * salesperson lands on /takepos/index.php on login instead of the dashboard.
+	 * Administrators and every other group are left untouched.
+	 *
+	 * The target group name defaults to "Sales" and can be overridden with the
+	 * global constant MYSTORE_POS_LANDING_GROUP (Setup > Other Setup, or via
+	 * Home > Setup > Other). The redirect only happens if the user actually holds
+	 * the takepos->run permission, so a mis-configured group can never lock a user
+	 * onto a page they are not allowed to open.
+	 *
+	 * @param array<string,mixed>	$parameters		Hook metadata (currentcontext, dol_authmode, dol_loginfo...)
+	 * @param User					$object			The freshly logged-in user
+	 * @param string				$action			Current action
+	 * @param HookManager			$hookmanager	Hook manager
+	 * @return int									0 = continue (this method exits on redirect)
+	 */
+	public function afterLogin($parameters, &$object, &$action, $hookmanager)
+	{
+		global $conf;
+
+		// Only act in the login context.
+		if (empty($parameters['currentcontext']) || $parameters['currentcontext'] != 'login') {
+			return 0;
+		}
+
+		$user = $object;
+
+		// Never redirect administrators.
+		if (empty($user) || !empty($user->admin)) {
+			return 0;
+		}
+
+		// Only redirect users who are actually allowed to use the POS terminal.
+		if (!$user->hasRight('takepos', 'run')) {
+			return 0;
+		}
+
+		// Only members of the "sales" group are sent to the POS terminal.
+		if (!$this->userInSalesGroup($user)) {
+			return 0;
+		}
+
+		// Send the salesperson straight to the POS terminal.
+		$newurl = dol_buildpath('/takepos/index.php', 1);
+		if ($_SERVER["PHP_SELF"] != $newurl) {   // avoid a redirect loop
+			header('Location: '.$newurl);
+			exit;
+		}
+
+		return 0;
+	}
+
+	/**
 	 * Answer current AJAX request with JSON and stop.
 	 *
 	 * @param array<string,mixed> $data Data to encode
@@ -109,7 +240,12 @@ class ActionsMystore
 	{
 		global $conf, $langs, $user;
 
-		if (empty($parameters['currentcontext']) || $parameters['currentcontext'] != 'takeposinvoice') {
+		// This module registers hooks under several contexts (takeposinvoice, login, main).
+		// HookManager runs a module's hook method only ONCE, for the first context it finds
+		// (see $modulealreadyexecuted in hookmanager.class.php), so $parameters['currentcontext']
+		// may be 'main' here rather than 'takeposinvoice'. Qualify on the page's full context
+		// list instead - it contains 'takeposinvoice' only on the POS invoice page.
+		if (!in_array('takeposinvoice', (array) $hookmanager->contextarray)) {
 			return 0;
 		}
 		if ($action != 'refundlines') {
@@ -374,9 +510,34 @@ class ActionsMystore
 
 		$this->resprints = '';
 
-		if (empty($parameters['currentcontext']) || $parameters['currentcontext'] != 'takeposinvoice') {
+		// This module registers hooks under several contexts (takeposinvoice, login, main).
+		// HookManager runs a module's hook method only ONCE, for the first context it finds
+		// (see $modulealreadyexecuted in hookmanager.class.php), so $parameters['currentcontext']
+		// may be 'main' here rather than 'takeposinvoice'. Qualify on the page's full context
+		// list instead - it contains 'takeposinvoice' only on the POS invoice page.
+		if (!in_array('takeposinvoice', (array) $hookmanager->contextarray)) {
 			return 0;
 		}
+
+		// After a completed sale (action=valid), core takepos runs parent.ClearSearch(true)
+		// (takepos/invoice.php), which triggers Search2 with an empty term; that empty-term
+		// branch blanks every product tile (#prodiv*) and returns WITHOUT reloading the
+		// catalog, so the product grid stays empty until a full page reload. Re-render the
+		// catalog for the current terminal/warehouse so the products reappear automatically.
+		// This script prints at invoice.php:~1876, i.e. AFTER the ClearSearch call, so it wins.
+		// Kept above the credit-note gates below so it runs even when the refund button is off.
+		$repaintscript = '';
+		if ($action == 'valid') {
+			$repaintscript = '<script>
+(function () {
+	try {
+		if (typeof parent.PrintCategories === "function") { parent.PrintCategories(0); }
+		if (typeof parent.LoadProducts === "function") { parent.LoadProducts(0); }
+	} catch (e) { if (window.console) { console.error("mystore: catalog repaint failed", e); } }
+})();
+</script>'."\n";
+		}
+		$this->resprints = $repaintscript;
 
 		// Same visibility conditions as the core "Create credit note" button (takepos/invoice.php)
 		if (!(($action == "valid" || $action == "history" || ($action == "addline" && $object->status == Facture::STATUS_CLOSED))
@@ -384,7 +545,11 @@ class ActionsMystore
 			&& !getDolGlobalString('TAKEPOS_NO_CREDITNOTE'))) {
 			return 0;
 		}
-		if (empty($object->id) || $object->id <= 0 || empty($object->lines) || !$user->hasRight('facture', 'creer')) {
+		// Show the Refund button to every POS role (same visibility as the core
+		// "Create credit note" button, which is not gated by facture rights either).
+		// Actually performing the refund still requires facture->creer — that check
+		// lives in the doActions() refundlines handler, not here.
+		if (empty($object->id) || $object->id <= 0 || empty($object->lines)) {
 			return 0;
 		}
 
@@ -441,20 +606,33 @@ class ActionsMystore
 		$modalhtml .= '<button type="button" class="block" onclick="document.getElementById(\'ModalRefund\').style.display=\'none\';">'.dol_escape_htmltag($langs->trans('Cancel')).'</button>';
 		$modalhtml .= '</div></div></div>';
 
+		$mystoreissales = $this->userInSalesGroup($user) ? 'true' : 'false';
+
 		$script = '<script>
 (function () {
+	// Inject the Refund button independently of the modal, so a modal-init error can
+	// never prevent the button from appearing. The core credit-note button is part of
+	// the fragment that takepos loads into #poslines via AJAX, so it may not be painted
+	// yet when this script first runs - retry for a few seconds until it exists.
+	function mystoreInjectRefund(attempts) {
+		var cnbtn = $("#poslines").find("button[onclick*=\'ModalCreditNote\'], a[onclick*=\'ModalCreditNote\']").first();
+		if (cnbtn.length == 0) {
+			if (attempts > 0) { setTimeout(function () { mystoreInjectRefund(attempts - 1); }, 150); }
+			return;
+		}
+		if ($("#mystorerefundbutton").length == 0) {
+			cnbtn.after(\' <button id="mystorerefundbutton" type="button">'.dol_escape_js($langs->trans('MyStoreRefund')).'</button>\');
+			$("#mystorerefundbutton").on("click", function () { ModalBox("ModalRefund"); });
+		}
+		// Hide the native "Create credit note" button only for members of the sales group.
+		if ('.$mystoreissales.') { cnbtn.hide(); } else { cnbtn.show(); }
+	}
+	mystoreInjectRefund(20);
+
+	try {
 	// (Re)create the refund modal with the data of the invoice currently loaded
 	$("#ModalRefund").remove();
 	$("body").append('.json_encode($modalhtml).');
-
-	// Add the Refund button just after the core "Create credit note" button,
-	// then hide the native "Create credit note" button (staff use Refund instead).
-	var cnbtn = $("#poslines button[onclick*=\'ModalCreditNote\']");
-	if (cnbtn.length > 0 && $("#mystorerefundbutton").length == 0) {
-		cnbtn.after(\' <button id="mystorerefundbutton" type="button">'.dol_escape_js($langs->trans('MyStoreRefund')).'</button>\');
-		$("#mystorerefundbutton").on("click", function () { ModalBox("ModalRefund"); });
-	}
-	cnbtn.hide();
 
 	// Touch friendly +/- steppers
 	$("#ModalRefund .mystore-refund-step").on("click", function () {
@@ -517,10 +695,13 @@ class ActionsMystore
 			}
 		});
 	});
+	} catch (e) {
+		if (window.console) { console.error("mystore: refund modal init failed", e); }
+	}
 })();
 </script>';
 
-		$this->resprints = $script;
+		$this->resprints = $repaintscript.$script;
 
 		return 0;
 	}
