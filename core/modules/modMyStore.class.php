@@ -89,7 +89,7 @@ class modMyStore extends DolibarrModules
 			'theme'             => 0,
 			'css'               => array('/mystore/css/mystore.css'),
 			'js'                => array(),
-			'hooks'             => array('takeposinvoice', 'login', 'main'),
+			'hooks'             => array('takeposinvoice', 'takeposfrontend', 'login', 'main', 'combinationcard'),
 			'moduleforexternal' => 0,
 			'websitetemplates'  => 0,
 			'captcha'           => 0,

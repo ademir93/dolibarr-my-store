@@ -18,14 +18,17 @@
 /**
  * \file    custom/mystore/class/actions_mystore.class.php
  * \ingroup mystore
- * \brief   Hooks for MyStore module: partial refund (credit note) from the TakePOS screen.
+ * \brief   Hooks for MyStore module: partial refund (credit note) from the TakePOS
+ *          screen, plus an Epson TM-T20 (80mm thermal) receipt layout.
  *
- * Registered on context 'takeposinvoice' (see modMyStore module_parts).
+ * Registered on contexts 'takeposinvoice' and 'takeposfrontend' (see modMyStore module_parts).
  * - completeTakePosInvoiceHeader: injects a "Refund" button next to the core
  *   "Create credit note" button and a modal to pick lines/quantities to return.
  * - doActions: handles action=refundlines (AJAX): creates a partial credit note,
  *   restocks returned products into the terminal warehouse and registers the
  *   cash refund payment. Answers JSON and exits.
+ * - TakeposReceipt: replaces the browser "Print ticket" HTML (takepos/receipt.php)
+ *   with a receipt formatted for an Epson TM-T20 (80mm monospace roll printer).
  */
 
 require_once DOL_DOCUMENT_ROOT.'/compta/facture/class/facture.class.php';
@@ -224,6 +227,150 @@ class ActionsMystore
 	}
 
 	/**
+	 * Create ALL selected variant combinations at once (cartesian product).
+	 *
+	 * Hooked on context 'combinationcard' from htdocs/variants/combinations.php, for the
+	 * "Create all defined combinations" submit. Selected attribute/value pairs arrive in
+	 * $parameters['features'], each entry "attributeId-valueId" (accumulated in the session
+	 * by core). Core keys them by attribute id, so several values of the SAME attribute
+	 * overwrite each other and only one combination is ever created. Here we group the
+	 * values per attribute and create one product combination for every element of the
+	 * cartesian product across attributes.
+	 *
+	 * @param array<string,mixed>	$parameters		Hook metadata; contains 'id' and 'features'
+	 * @param Product				$object			Parent product (loaded by combinations.php)
+	 * @param string				$action			Current action ('add' or 'create')
+	 * @param HookManager			$hookmanager	Hook manager
+	 * @return int									>0/<0 = handled (core skips), 0 = not handled (core runs). Exits on success.
+	 */
+	private function createAllVariantCombinations($parameters, &$object, &$action, $hookmanager)
+	{
+		global $langs, $user;
+
+		require_once DOL_DOCUMENT_ROOT.'/variants/class/ProductAttribute.class.php';
+		require_once DOL_DOCUMENT_ROOT.'/variants/class/ProductAttributeValue.class.php';
+		require_once DOL_DOCUMENT_ROOT.'/variants/class/ProductCombination.class.php';
+
+		$langs->loadLangs(array('products', 'errors'));
+
+		$id = (int) (isset($parameters['id']) ? $parameters['id'] : $object->id);
+		$features = (isset($parameters['features']) && is_array($parameters['features'])) ? $parameters['features'] : array();
+
+		// Nothing selected: let core handle it (plain "add" page load, or its own ErrorFieldsRequired).
+		if (empty($features)) {
+			return 0;
+		}
+
+		// Re-read the same submit fields core reads. Kept self-contained so we do not depend on
+		// combinations.php page-level variables.
+		$reference = trim((string) GETPOST('reference', 'alpha'));
+		if (empty($reference)) {
+			$reference = false;
+		}
+		$weight_impact = (float) price2num(GETPOSTFLOAT('weight_impact', 2));
+		$price_impact_percent = (bool) GETPOST('price_impact_percent');
+		$price_impact = $price_impact_percent ? GETPOSTFLOAT('price_impact', 2) : GETPOSTFLOAT('price_impact', 'MU');
+		$price_impact = price2num($price_impact);
+		$clone_categories = (bool) GETPOST('clone_categories');
+
+		$level_price_impact = array_map('floatval', array_map('price2num', GETPOST('level_price_impact', 'array')));
+		$level_price_impact_percent = array_map('boolval', GETPOST('level_price_impact_percent', 'array'));
+		if (!getDolGlobalString('PRODUIT_MULTIPRICES') && !getDolGlobalString('PRODUIT_CUSTOMER_PRICES_AND_MULTIPRICES')) {
+			$level_price_impact = array(1 => $price_impact);
+			$level_price_impact_percent = array(1 => $price_impact_percent);
+		}
+
+		// 1) Group selected values by attribute (validated + deduplicated).
+		$prodattr = new ProductAttribute($this->db);
+		$prodattr_val = new ProductAttributeValue($this->db);
+		$grouped = array();
+		foreach ($features as $feature) {
+			$explode = explode('-', $feature);
+			$attrid = (int) $explode[0];
+			$valid = isset($explode[1]) ? (int) $explode[1] : 0;
+			if ($attrid <= 0 || $valid <= 0) {
+				continue;
+			}
+			if ($prodattr->fetch($attrid) <= 0 || $prodattr_val->fetch($valid) <= 0) {
+				continue;
+			}
+			if (!isset($grouped[$attrid])) {
+				$grouped[$attrid] = array();
+			}
+			if (!in_array($valid, $grouped[$attrid])) {
+				$grouped[$attrid][] = $valid;
+			}
+		}
+
+		if (empty($grouped)) {
+			setEventMessages($langs->trans('ErrorFieldsRequired'), null, 'errors');
+			return 1; // handled (invalid selection): prevent core from re-processing
+		}
+
+		// 2) Cartesian product: one value per attribute per combination.
+		$combos = array(array());
+		foreach ($grouped as $attrid => $valueids) {
+			$next = array();
+			foreach ($combos as $combo) {
+				foreach ($valueids as $vid) {
+					$combo[$attrid] = $vid;
+					$next[] = $combo;
+				}
+			}
+			$combos = $next;
+		}
+
+		// 3) Create each combination, skipping any that already exists.
+		$prodcomb = new ProductCombination($this->db);
+		$created = 0;
+		$existing = 0;
+		$error = 0;
+
+		$this->db->begin();
+		foreach ($combos as $sanit_features) {
+			if ($prodcomb->fetchByProductCombination2ValuePairs($id, $sanit_features)) {
+				$existing++;
+				continue;
+			}
+
+			// Only force a reference when a single combination is created; forcing the same
+			// reference on several variants would collide them onto one product.
+			$forced_ref = (count($combos) == 1) ? $reference : false;
+
+			$result = $prodcomb->createProductCombination($user, $object, $sanit_features, array(), $level_price_impact_percent, $level_price_impact, $weight_impact, $forced_ref, '', $clone_categories);
+			if ($result > 0) {
+				$created++;
+			} else {
+				$langs->load('errors');
+				setEventMessages($prodcomb->error, $prodcomb->errors, 'errors');
+				$error++;
+				break;
+			}
+		}
+
+		if ($error) {
+			$this->db->rollback();
+			$this->errors[] = 'createProductCombinationFailed';
+			return -1; // handled with error: core must not create anything
+		}
+
+		$this->db->commit();
+
+		if ($created > 0) {
+			setEventMessages($langs->trans('RecordSaved'), null, 'mesgs');
+		} elseif ($existing > 0) {
+			setEventMessages($langs->trans('ErrorRecordAlreadyExists'), null, 'errors');
+		}
+
+		unset($_SESSION['addvariant_'.$id]);
+
+		// Same redirect as core after a successful create. Safe: combinations.php sends no output
+		// before llxHeader() (which is well after this action block).
+		header('Location: '.dol_buildpath('/variants/combinations.php?id='.$id, 2));
+		exit();
+	}
+
+	/**
 	 * Handle action=refundlines called by the Refund modal (AJAX POST).
 	 * Creates a credit note containing only the selected lines/quantities of the
 	 * source invoice, validates it with stock increase into the terminal warehouse
@@ -239,6 +386,14 @@ class ActionsMystore
 	public function doActions($parameters, &$object, &$action, $hookmanager)
 	{
 		global $conf, $langs, $user;
+
+		// MyStore: on the product variants page (context 'combinationcard') core only ever
+		// creates a SINGLE combination when several are selected. We take over the "Create"
+		// submit and create EVERY selected combination as a cartesian product instead.
+		// See htdocs/custom/mystore/doc/variants-combinations-multi-create.md.
+		if (in_array('combinationcard', (array) $hookmanager->contextarray)) {
+			return $this->createAllVariantCombinations($parameters, $object, $action, $hookmanager);
+		}
 
 		// This module registers hooks under several contexts (takeposinvoice, login, main).
 		// HookManager runs a module's hook method only ONCE, for the first context it finds
@@ -702,6 +857,226 @@ class ActionsMystore
 </script>';
 
 		$this->resprints = $repaintscript.$script;
+
+		return 0;
+	}
+
+	/**
+	 * Hook: replace the TakePOS browser receipt with an Epson TM-T20 layout.
+	 *
+	 * Fires from htdocs/takepos/receipt.php on context 'takeposfrontend'
+	 * (action 'TakeposReceipt'). receipt.php has already emitted <html><head> (via
+	 * top_htmlhead) and <body>; when we set $hookmanager->resPrint it is printed and
+	 * the page returns immediately, skipping the whole default receipt. So we output
+	 * BODY CONTENT ONLY (with our own inline <style>), sized for an 80mm thermal roll
+	 * (~72mm printable), monospace, and we trigger window.print() ourselves.
+	 *
+	 * Honors the same admin settings as the core receipt where relevant:
+	 * TAKEPOS_RECEIPT_NAME, TAKEPOS_SHOW_CUSTOMER, TAKEPOS_HIDE_DATE_OF_PRINTING,
+	 * TAKEPOS_SHOW_HT_RECEIPT, TAKEPOS_HEADER / TAKEPOS_FOOTER (+ terminal suffix).
+	 *
+	 * Note: in LNE certified mode receipt.php never calls this hook (format is forced),
+	 * so this method only takes effect when LNE is off.
+	 *
+	 * @param array			$parameters		Hook parameters (empty here)
+	 * @param Facture		$object			The POS invoice being printed
+	 * @param string		$action			Current action
+	 * @param HookManager	$hookmanager	Hook manager
+	 * @return int							0 = OK
+	 */
+	public function TakeposReceipt($parameters, &$object, &$action, $hookmanager)
+	{
+		global $conf, $langs, $mysoc;
+
+		// Only act on the POS front receipt page.
+		if (!in_array('takeposfrontend', (array) $hookmanager->contextarray)) {
+			return 0;
+		}
+		if (empty($object) || empty($object->id)) {
+			return 0;
+		}
+
+		$langs->loadLangs(array('mystore@mystore', 'cashdesk', 'companies', 'bills', 'main'));
+		$currency = $conf->currency;
+		$term = isset($_SESSION['takeposterminal']) ? $_SESSION['takeposterminal'] : '0';
+
+		$showht = getDolGlobalInt('TAKEPOS_SHOW_HT_RECEIPT');
+
+		// --- Free header/footer text (same constants + substitutions as core receipt) ---
+		$freeheader = getDolGlobalString('TAKEPOS_HEADER').getDolGlobalString('TAKEPOS_HEADER'.$term);
+		$freefooter = getDolGlobalString('TAKEPOS_FOOTER').getDolGlobalString('TAKEPOS_FOOTER'.$term);
+		if ($freeheader !== '' || $freefooter !== '') {
+			$substitutionarray = getCommonSubstitutionArray($langs, 0, null, $object);
+			complete_substitutions_array($substitutionarray, $langs, $object);
+			if ($freeheader !== '') {
+				$freeheader = make_substitutions($freeheader, $substitutionarray);
+			}
+			if ($freefooter !== '') {
+				$freefooter = make_substitutions($freefooter, $substitutionarray);
+			}
+		}
+
+		// --- Group VAT by rate (for the tax breakdown block) ---
+		$vatgroups = array();
+		if (is_array($object->lines)) {
+			foreach ($object->lines as $line) {
+				$rate = (string) price2num($line->tva_tx);
+				if (!isset($vatgroups[$rate])) {
+					$vatgroups[$rate] = array('base' => 0, 'vat' => 0);
+				}
+				$vatgroups[$rate]['base'] += $line->total_ht;
+				$vatgroups[$rate]['vat'] += $line->total_tva;
+			}
+			ksort($vatgroups, SORT_NUMERIC);
+		}
+
+		// --- Payments + change (no payment data is in scope at the hook; query it) ---
+		$payments = array();
+		$totalchange = 0;
+		$sql = "SELECT p.datep as date, p.num_paiement as num, pf.amount as amount, p.pos_change as pos_change, cp.code as code";
+		$sql .= " FROM ".MAIN_DB_PREFIX."paiement_facture as pf";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."paiement as p ON p.rowid = pf.fk_paiement";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."c_paiement as cp ON cp.id = p.fk_paiement AND cp.entity IN (".getEntity('c_paiement').")";
+		$sql .= " WHERE pf.fk_facture = ".((int) $object->id);
+		$sql .= " ORDER BY p.datep";
+		$resql = $this->db->query($sql);
+		if ($resql) {
+			while ($row = $this->db->fetch_object($resql)) {
+				$label = $langs->transnoentitiesnoconv("PaymentTypeShort".$row->code);
+				if ($label == "PaymentTypeShort".$row->code) {
+					$label = $row->code;
+				}
+				$payments[] = array('label' => $label, 'amount' => (float) $row->amount);
+				$totalchange += (float) $row->pos_change;
+			}
+			$this->db->free($resql);
+		}
+
+		// ------------------------------------------------------------------ output
+		$out = '<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { width:72mm; margin:0 auto; padding:2mm 0; color:#000; background:#fff;
+       font-family:"Courier New",Consolas,monospace; font-size:12px; line-height:1.25; }
+.tm-c { text-align:center; } .tm-r { text-align:right; } .tm-l { text-align:left; }
+.tm-b { font-weight:bold; }
+.tm-name { font-size:16px; font-weight:bold; }
+.tm-big { font-size:15px; }
+.tm-sep { border:0; border-top:1px dashed #000; margin:4px 0; }
+.tm-row { display:flex; justify-content:space-between; align-items:baseline; gap:6px; }
+.tm-row > span:last-child { white-space:nowrap; }
+.tm-item { margin:2px 0; }
+.tm-muted { font-size:11px; }
+@media print { @page { margin:0; size:72mm auto; } body { width:72mm; } }
+</style>
+';
+		$out .= '<div id="tm-receipt">';
+
+		// Company header
+		$out .= '<div class="tm-c tm-name">'.dol_escape_htmltag($mysoc->name).'</div>';
+		$addr = array();
+		if (!empty($mysoc->address)) {
+			$addr[] = dol_escape_htmltag($mysoc->address);
+		}
+		$cityline = trim($mysoc->zip.' '.$mysoc->town);
+		if ($cityline !== '') {
+			$addr[] = dol_escape_htmltag($cityline);
+		}
+		if (!empty($mysoc->phone)) {
+			$addr[] = $langs->transnoentitiesnoconv("Phone").': '.dol_escape_htmltag($mysoc->phone);
+		}
+		if (!empty($mysoc->idprof1)) {
+			$addr[] = dol_escape_htmltag($langs->transcountrynoentities("ProfId1Short", $mysoc->country_code).': '.$mysoc->idprof1);
+		}
+		if (!empty($mysoc->tva_intra)) {
+			$addr[] = dol_escape_htmltag($langs->transnoentitiesnoconv("VATIntra").': '.$mysoc->tva_intra);
+		}
+		if (count($addr)) {
+			$out .= '<div class="tm-c tm-muted">'.implode('<br>', $addr).'</div>';
+		}
+
+		// Free header text
+		if ($freeheader !== '') {
+			$out .= '<div class="tm-c tm-muted">'.dol_nl2br($freeheader).'</div>';
+		}
+
+		$out .= '<hr class="tm-sep">';
+
+		// Receipt meta (ref, date, terminal)
+		$receiptlabel = getDolGlobalString('TAKEPOS_RECEIPT_NAME');
+		if ($receiptlabel === '') {
+			$receiptlabel = $langs->transnoentitiesnoconv("InvoiceRef");
+		}
+		$out .= '<div class="tm-row"><span>'.dol_escape_htmltag($receiptlabel).'</span><span class="tm-b">'.dol_escape_htmltag($object->ref).'</span></div>';
+		if (!getDolGlobalInt('TAKEPOS_HIDE_DATE_OF_PRINTING')) {
+			$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("Date").'</span><span>'.dol_print_date($object->date ? $object->date : dol_now(), 'dayhour').'</span></div>';
+		}
+		$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("PointOfSale").'</span><span>'.dol_escape_htmltag($term).'</span></div>';
+
+		// Customer (optional)
+		if (getDolGlobalInt('TAKEPOS_SHOW_CUSTOMER') && $object->socid > 0) {
+			$object->fetch_thirdparty();
+			if (!empty($object->thirdparty->name)) {
+				$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("Customer").'</span><span>'.dol_escape_htmltag($object->thirdparty->name).'</span></div>';
+			}
+		}
+
+		$out .= '<hr class="tm-sep">';
+
+		// Line items: label on its own line, then "qty x unit" + line total
+		if (is_array($object->lines)) {
+			foreach ($object->lines as $line) {
+				$label = !empty($line->product_label) ? $line->product_label : $line->desc;
+				$label = dol_string_nohtmltag($label);
+				$unit = ($line->qty != 0) ? ($showht ? $line->total_ht / $line->qty : $line->total_ttc / $line->qty) : 0;
+				$linetotal = $showht ? $line->total_ht : $line->total_ttc;
+				$out .= '<div class="tm-item">';
+				$out .= '<div class="tm-l">'.dol_escape_htmltag($label).'</div>';
+				$out .= '<div class="tm-row tm-muted"><span>'.price2num($line->qty).' x '.price($unit, 0, $langs, 0, -1, -1, $currency).'</span><span class="tm-b">'.price($linetotal, 0, $langs, 0, -1, -1, $currency).'</span></div>';
+				$out .= '</div>';
+			}
+		}
+
+		$out .= '<hr class="tm-sep">';
+
+		// Totals
+		if ($showht) {
+			$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("TotalHT").'</span><span>'.price($object->total_ht, 0, $langs, 0, -1, -1, $currency).'</span></div>';
+			foreach ($vatgroups as $rate => $g) {
+				$out .= '<div class="tm-row tm-muted"><span>'.$langs->transnoentitiesnoconv("VAT").' '.vatrate($rate, true).'</span><span>'.price($g['vat'], 0, $langs, 0, -1, -1, $currency).'</span></div>';
+			}
+			$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("TotalVAT").'</span><span>'.price($object->total_tva, 0, $langs, 0, -1, -1, $currency).'</span></div>';
+		} else {
+			// TTC receipt: still show the VAT contained per rate (common on fiscal tickets)
+			foreach ($vatgroups as $rate => $g) {
+				$out .= '<div class="tm-row tm-muted"><span>'.$langs->transnoentitiesnoconv("VAT").' '.vatrate($rate, true).'</span><span>'.price($g['vat'], 0, $langs, 0, -1, -1, $currency).'</span></div>';
+			}
+		}
+		$out .= '<div class="tm-row tm-big tm-b"><span>'.$langs->transnoentitiesnoconv("TotalTTC").'</span><span>'.price($object->total_ttc, 0, $langs, 0, -1, -1, $currency).'</span></div>';
+
+		// Payments + change
+		if (count($payments)) {
+			$out .= '<hr class="tm-sep">';
+			foreach ($payments as $p) {
+				$out .= '<div class="tm-row"><span>'.dol_escape_htmltag($p['label']).'</span><span>'.price($p['amount'], 0, $langs, 0, -1, -1, $currency).'</span></div>';
+			}
+			if ($totalchange > 0) {
+				$out .= '<div class="tm-row"><span>'.$langs->transnoentitiesnoconv("Change").'</span><span>'.price($totalchange, 0, $langs, 0, -1, -1, $currency).'</span></div>';
+			}
+		}
+
+		// Free footer text
+		if ($freefooter !== '') {
+			$out .= '<hr class="tm-sep">';
+			$out .= '<div class="tm-c tm-muted">'.dol_nl2br($freefooter).'</div>';
+		}
+
+		$out .= '<div class="tm-c tm-muted" style="margin-top:6px;">'.$langs->transnoentitiesnoconv("MyStoreReceiptThanks").'</div>';
+		$out .= '</div>'; // #tm-receipt
+
+		// We took over the page before its auto window.print(); trigger it ourselves.
+		$out .= '<script>window.onload = function () { window.print(); };</script>';
+
+		$hookmanager->resPrint = $out;
 
 		return 0;
 	}

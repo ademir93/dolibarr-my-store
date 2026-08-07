@@ -41,3 +41,8 @@ MyStoreRefundDone = Refund done. Credit note %s created, stock updated, %s retur
 MyStoreRefundDoneNoPayment = Credit note %s created and stock updated, but no cash payment was recorded (no cash account configured for this terminal).
 MyStoreRefundErrorNoLines = No valid lines to refund
 MyStoreRefundErrorSourceInvoice = Source invoice cannot be refunded
+
+#
+# TakePOS receipt (Epson TM-T20)
+#
+MyStoreReceiptThanks = Thank you for your purchase!
